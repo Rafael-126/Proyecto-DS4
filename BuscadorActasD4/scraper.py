@@ -158,6 +158,7 @@ def rastrear(sesion: requests.Session, url_inicial: str) -> dict[str, str]:
                 visitadas.add(enlace)
                 cola.append((enlace, nivel + 1))
 
+
     return pdfs
 
 
