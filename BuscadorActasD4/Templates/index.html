@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block content %}
+
+<section class="hero">
+  <h1 class="hero-titulo">Encuentra información en las actas</h1>
+  <p class="hero-texto">Escribe una palabra o frase. Aunque tenga errores de escritura, la buscamos.</p>
+
+  <form method="get" action="{{ url_for('index') }}" class="buscador" role="search">
+    <input type="search" name="q" value="{{ q }}" class="form-control buscador-campo"
+           placeholder="Ej. servicio social, plan de estudios…" autocomplete="off" autofocus
+           aria-label="Consulta">
+    <button type="submit" class="btn buscador-boton">Buscar</button>
+  </form>
+</section>
+
+{% if total == 0 %}
+  <div class="aviso aviso-amarillo">
+    Todavía no hay actas indexadas. Ejecuta <code>python scraper.py run</code>
+    y después <code>python indexer.py</code>.
+  </div>
+
+{% elif vacia %}
+  <div class="aviso aviso-azul">Escribe algo para buscar.</div>
+
+{% elif consultado %}
+  {% if resultados %}
+    <p class="resumen">
+      <strong>{{ resultados|length }}</strong> resultado{{ '' if resultados|length == 1 else 's' }}
+      para <strong>“{{ q }}”</strong>
+      {% if segundos is not none %}<span class="resumen-tiempo">· {{ segundos }} s</span>{% endif %}
+    </p>
+
+    {% for r in resultados %}
+    <article class="resultado">
+      <div class="resultado-cabecera">
+        <h2 class="resultado-titulo">{{ r.nombre }}</h2>
+        <span class="similitud {{ 'similitud-alta' if r.porcentaje >= 90 else 'similitud-media' if r.porcentaje >= 80 else 'similitud-baja' }}"
+              title="Similitud con la consulta">{{ r.porcentaje }}%</span>
+      </div>
+      <div class="resultado-pagina">Página {{ r.pagina }}</div>
+
+      <p class="resultado-texto">
+        {% if r.coincidencia %}
+          {{ r.antes }} <mark>{{ r.coincidencia }}</mark> {{ r.despues }}
+        {% else %}
+          {{ r.fragmento }}
+        {% endif %}
+      </p>
+
+      <a href="{{ r.url }}" target="_blank" rel="noopener" class="resultado-enlace">
+        Abrir PDF original <span aria-hidden="true">→</span>
+      </a>
+    </article>
+    {% endfor %}
+
+  {% else %}
+    <div class="aviso aviso-azul">
+      No se encontraron coincidencias para <strong>“{{ q }}”</strong>.
+      Prueba con otras palabras o revisa la escritura.
+    </div>
+  {% endif %}
+{% endif %}
+
+{% endblock %}
