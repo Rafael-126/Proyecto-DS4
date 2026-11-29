@@ -144,7 +144,7 @@ def rastrear(sesion: requests.Session, url_inicial: str) -> dict[str, str]:
         if "html" not in resp.headers.get("Content-Type", "").lower():
             continue
 
-        for enlace, texto in extraer_enlaces(resp.text, resp.url):
+        for enlace, texto in extraer_enlaces(resp.content, resp.url):
             if es_pdf(enlace):
                 # conservamos el primer texto no vacio que se encuentre
                 if not pdfs.get(enlace):
@@ -240,13 +240,22 @@ def cmd_run(_args) -> int:
 
     for url_inicial in urls:
         print(f"\n== {url_inicial}")
-        pdfs = rastrear(sesion, url_inicial)
+        try:
+            pdfs = rastrear(sesion, url_inicial)
+        except Exception as e:  # un fallo en una URL no debe detener las demas
+            log.error("Error al recorrer %s: %s", url_inicial, e)
+            resumen["fallido"] += 1
+            continue
         print(f"   {len(pdfs)} PDFs encontrados")
         for url_pdf, texto in sorted(pdfs.items()):
             if url_pdf in vistos:
                 continue
             vistos.add(url_pdf)
-            estado = descargar(sesion, con, url_pdf, texto)
+            try:
+                estado = descargar(sesion, con, url_pdf, texto)
+            except Exception as e:  # un PDF problematico no debe detener el proceso
+                log.error("Error inesperado con %s: %s", url_pdf, e)
+                estado = "fallido"
             resumen[estado] += 1
             if estado == "descargado":
                 print(f"   + {texto or url_pdf}")
