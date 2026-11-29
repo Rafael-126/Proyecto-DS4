@@ -1,0 +1,144 @@
+{% extends "base.html" %}
+
+{% block head %}
+  {% if trabajo.corriendo %}<meta http-equiv="refresh" content="3">{% endif %}
+{% endblock %}
+
+{% block content %}
+
+<section class="encabezado-pagina">
+  <h1 class="pagina-titulo">Fuentes y documentos</h1>
+  <p class="pagina-texto">Registra las páginas donde se publican las actas, descárgalas y revisa el registro de PDFs.</p>
+</section>
+
+{% if mensaje %}
+  <div class="aviso aviso-{{ 'amarillo' if tipo == 'aviso' else 'rojo' if tipo == 'error' else 'verde' if tipo == 'ok' else 'azul' }}">{{ mensaje }}</div>
+{% endif %}
+
+<!-- ================= URLs registradas ================= -->
+<section class="panel">
+  <h2 class="panel-titulo">1. URLs registradas</h2>
+  <p class="panel-texto">
+    Se guardan en <code>config/urls.json</code> y se reutilizan en cada escaneo,
+    sin modificar el código.
+  </p>
+
+  <form method="post" action="{{ url_for('agregar_url') }}" class="fila-formulario">
+    <input type="url" name="url" class="campo" required
+           placeholder="https://ejemplo.com/pagina-de-actas" aria-label="Nueva URL">
+    <button type="submit" class="boton boton-azul">Agregar URL</button>
+  </form>
+
+  {% if urls %}
+    <ol class="lista-urls">
+      {% for u in urls %}<li><a href="{{ u }}" target="_blank" rel="noopener">{{ u }}</a></li>{% endfor %}
+    </ol>
+  {% else %}
+    <p class="vacio">Todavía no hay URLs registradas.</p>
+  {% endif %}
+</section>
+
+<!-- ================= Escaneo ================= -->
+<section class="panel">
+  <h2 class="panel-titulo">2. Descargar e indexar</h2>
+  <p class="panel-texto">
+    Recorre las URLs registradas, descarga solo los PDFs que todavía no están en la carpeta
+    <code>downloads/</code> y luego indexa los nuevos. Es lo mismo que ejecutar
+    <code>python scraper.py run</code> y <code>python indexer.py</code>.
+  </p>
+
+  <form method="post" action="{{ url_for('escanear') }}" class="fila-formulario">
+    <button type="submit" class="boton boton-amarillo" {{ 'disabled' if trabajo.corriendo }}>
+      {{ 'Escaneando…' if trabajo.corriendo else 'Descargar e indexar' }}
+    </button>
+    {% if trabajo.corriendo %}
+      <span class="estado-escaneo estado-corriendo">En curso desde las {{ trabajo.inicio.strftime('%H:%M:%S') }}</span>
+    {% elif trabajo.fin %}
+      <span class="estado-escaneo {{ 'estado-ok' if trabajo.exito else 'estado-error' }}">
+        {{ 'Terminó correctamente' if trabajo.exito else 'Terminó con errores' }} a las {{ trabajo.fin.strftime('%H:%M:%S') }}
+      </span>
+    {% endif %}
+  </form>
+
+  {% if log %}
+    <details class="registro-log" {{ 'open' if trabajo.corriendo }}>
+      <summary>Ver salida del último escaneo</summary>
+      <pre>{{ log }}</pre>
+    </details>
+  {% endif %}
+</section>
+
+<!-- ================= Registro de PDFs ================= -->
+<section class="panel">
+  <h2 class="panel-titulo">3. Registro de PDFs descargados</h2>
+
+  <div class="resumen-tarjetas">
+    <a class="tarjeta {{ 'tarjeta-activa' if not filtro }}" href="{{ url_for('fuentes') }}">
+      <span class="tarjeta-numero">{{ registrados }}</span><span class="tarjeta-etiqueta">Registrados</span>
+    </a>
+    <a class="tarjeta {{ 'tarjeta-activa' if filtro == 'indexado' }}" href="{{ url_for('fuentes', estado='indexado') }}">
+      <span class="tarjeta-numero">{{ conteo['indexado'] }}</span><span class="tarjeta-etiqueta">Indexados</span>
+    </a>
+    <a class="tarjeta {{ 'tarjeta-activa' if filtro == 'sin_texto' }}" href="{{ url_for('fuentes', estado='sin_texto') }}">
+      <span class="tarjeta-numero">{{ conteo['sin_texto'] }}</span><span class="tarjeta-etiqueta">Sin texto</span>
+    </a>
+    <a class="tarjeta {{ 'tarjeta-activa' if filtro == 'pendiente' }}" href="{{ url_for('fuentes', estado='pendiente') }}">
+      <span class="tarjeta-numero">{{ conteo['pendiente'] }}</span><span class="tarjeta-etiqueta">Pendientes</span>
+    </a>
+    <a class="tarjeta {{ 'tarjeta-activa' if filtro == 'error' }}" href="{{ url_for('fuentes', estado='error') }}">
+      <span class="tarjeta-numero">{{ conteo['error'] }}</span><span class="tarjeta-etiqueta">Con error</span>
+    </a>
+  </div>
+
+  {% if faltantes == 0 and huerfanos == 0 %}
+    <div class="aviso aviso-verde">
+      Registro consistente: los {{ registrados }} PDFs registrados existen en <code>downloads/</code>
+      y no hay archivos sin registrar.
+    </div>
+  {% else %}
+    <div class="aviso aviso-amarillo">
+      {% if faltantes %}<strong>{{ faltantes }}</strong> PDF(s) están registrados pero no existen en <code>downloads/</code>
+        (se vuelven a descargar al presionar «Descargar e indexar»).{% endif %}
+      {% if huerfanos %}<strong>{{ huerfanos }}</strong> archivo(s) de <code>downloads/</code> no tienen registro en la base de datos.{% endif %}
+    </div>
+  {% endif %}
+
+  {% if filas %}
+    <div class="tabla-contenedor">
+      <table class="tabla">
+        <thead>
+          <tr><th>Acta</th><th>Estado</th><th>En disco</th><th>Descargado</th><th>Enlaces</th></tr>
+        </thead>
+        <tbody>
+          {% for d in filas %}
+          <tr>
+            <td>
+              <div class="celda-nombre">{{ d.nombre }}</div>
+              <div class="celda-ruta">{{ d.ruta_local }}</div>
+            </td>
+            <td><span class="etiqueta etiqueta-{{ d.estado_indexacion }}">{{ d.estado_indexacion|replace('_', ' ') }}</span></td>
+            <td>{% if en_disco[d.id] %}<span class="si">Sí</span>{% else %}<span class="no">Falta</span>{% endif %}</td>
+            <td class="celda-fecha">{{ d.fecha_descarga[:16]|replace('T', ' ') }}</td>
+            <td class="celda-enlaces">
+              {% if en_disco[d.id] %}<a href="{{ url_for('pdf_local', doc_id=d.id) }}" target="_blank" rel="noopener">Copia local</a>{% endif %}
+              <a href="{{ d.url }}" target="_blank" rel="noopener">Original</a>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    {% if total_paginas > 1 %}
+      <nav class="paginacion" aria-label="Páginas del registro">
+        {% if pagina > 1 %}<a href="{{ url_for('fuentes', estado=filtro, pagina=pagina - 1) }}">← Anterior</a>{% else %}<span></span>{% endif %}
+        <span>Página {{ pagina }} de {{ total_paginas }}</span>
+        {% if pagina < total_paginas %}<a href="{{ url_for('fuentes', estado=filtro, pagina=pagina + 1) }}">Siguiente →</a>{% else %}<span></span>{% endif %}
+      </nav>
+    {% endif %}
+  {% else %}
+    <p class="vacio">No hay documentos {{ 'con este estado' if filtro else 'registrados todavía' }}.</p>
+  {% endif %}
+</section>
+
+{% endblock %}

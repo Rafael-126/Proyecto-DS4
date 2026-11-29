@@ -2,6 +2,7 @@
 {% block content %}
 
 <section class="hero">
+  <img class="hero-logo" src="{{ url_for('static', filename='logo.png') }}" alt="Logotipo">
   <h1 class="hero-titulo">Encuentra información en las actas</h1>
   <p class="hero-texto">Escribe una palabra o frase. Aunque tenga errores de escritura, la buscamos.</p>
 
@@ -15,8 +16,8 @@
 
 {% if total == 0 %}
   <div class="aviso aviso-amarillo">
-    Todavía no hay actas indexadas. Ejecuta <code>python scraper.py run</code>
-    y después <code>python indexer.py</code>.
+    Todavía no hay actas indexadas. Ve a <a href="{{ url_for('fuentes') }}">Fuentes y documentos</a>,
+    registra una URL y presiona «Descargar e indexar».
   </div>
 
 {% elif vacia %}
