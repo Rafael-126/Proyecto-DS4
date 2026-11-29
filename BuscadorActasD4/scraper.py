@@ -1,257 +1,307 @@
-"""Extraccion de texto e indexacion de los PDFs descargados.
+"""Recorrido de enlaces y descarga de PDFs.
 
 Uso:
-    python indexer.py                  # indexa los documentos pendientes
-    python indexer.py --todo           # vuelve a indexar todos
-    python indexer.py --ocr            # OCR de las actas escaneadas (sin_texto)
-    python indexer.py --ocr --limite 3 # prueba rapida con 3 documentos
-    python indexer.py --ocr --todos    # OCR de TODOS los sin_texto, no solo actas
-
-Para cada PDF: extrae el texto pagina por pagina, lo divide en fragmentos y
-lo guarda en la tabla `fragmentos` junto con su version normalizada.
-
-El OCR (reconocimiento de texto en imagenes) es lento, por eso es opcional y,
-por defecto, solo se aplica a documentos cuyo nombre parece un acta o sesion.
-Requiere Tesseract instalado con el idioma espanol.
+    python scraper.py run                 # recorre todas las URLs registradas
+    python scraper.py add-url "<URL>"     # registra una URL nueva
+    python scraper.py list-urls           # muestra las URLs registradas
 """
 
 import argparse
-import os
+import hashlib
+import json
+import logging
 import re
 import sys
 import time
+import unicodedata
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import unquote, urldefrag, urljoin, urlparse
+
+import requests
+from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 import db
-from search import normalizar
-
-try:
-    import pymupdf
-except ImportError:  # versiones antiguas de PyMuPDF
-    import fitz as pymupdf
 
 # --------------------------------------------------------------------------
 # Configuracion (ajustar aqui)
 # --------------------------------------------------------------------------
-MAX_CARACTERES = 1200          # tamano maximo de un fragmento
-SOLAPE = 200                   # caracteres que se repiten entre fragmentos contiguos
-MIN_CARACTERES_TOTALES = 30    # por debajo de esto el PDF se considera sin texto
+MAX_PROFUNDIDAD = 3            # niveles de enlaces a seguir desde la URL inicial
+PAUSA = 1.0                    # segundos entre solicitudes
+TIMEOUT = 30                   # segundos por solicitud
+MAX_PAGINAS_POR_URL = 300      # tope de seguridad por cada URL registrada
+# Solo se siguen enlaces cuya ruta o texto contengan alguna de estas palabras
+# (sin acentos, en minusculas). Ajustar si el sitio usa otros nombres.
+PALABRAS_CLAVE = ("acta", "acuerdo", "sesion", "consejo", "historial")
+# Paginas de un solo anio, como /2018-3/ o /2005/ (no contienen ninguna palabra clave)
+PATRON_PAGINA_ANIO = re.compile(r"^/(19|20)\d{2}(-\d+)?/?$")
+PATRON_TEXTO_ANIO = re.compile(r"^(19|20)\d{2}$")
+USER_AGENT = "Mozilla/5.0 (compatible; BuscadorActas/0.1; proyecto universitario)"
 
-OCR_IDIOMA = "spa"             # idioma de Tesseract
-OCR_DPI = 300                  # resolucion con la que se lee cada pagina
-# El OCR solo se aplica a documentos cuyo nombre o archivo coincida con esto
-PATRON_ACTAS = re.compile(r"acta|sesi", re.IGNORECASE)
-# Lugares donde suele estar la carpeta "tessdata" de Tesseract
-CARPETAS_TESSDATA = [
-    r"C:\Program Files\Tesseract-OCR\tessdata",
-    r"C:\Program Files (x86)\Tesseract-OCR\tessdata",
-    "/usr/share/tesseract-ocr/5/tessdata",
-    "/usr/share/tesseract-ocr/4.00/tessdata",
-    "/usr/share/tessdata",
-    "/usr/local/share/tessdata",
-    "/opt/homebrew/share/tessdata",
-]
+CARPETA_DESCARGAS = db.BASE_DIR / "downloads"
+ARCHIVO_URLS = db.BASE_DIR / "config" / "urls.json"
+
+log = logging.getLogger("scraper")
 
 
 # --------------------------------------------------------------------------
-# OCR
+# URLs registradas (config/urls.json)
 # --------------------------------------------------------------------------
-def configurar_tesseract() -> None:
-    """Localiza los datos de idioma de Tesseract y fija TESSDATA_PREFIX."""
-    archivo = f"{OCR_IDIOMA}.traineddata"
-    actual = os.environ.get("TESSDATA_PREFIX")
-    for carpeta in ([actual] if actual else []) + CARPETAS_TESSDATA:
-        if carpeta and os.path.isfile(os.path.join(carpeta, archivo)):
-            os.environ["TESSDATA_PREFIX"] = carpeta
-            return
-    raise SystemExit(
-        f"No encuentro {archivo}. Para usar OCR:\n"
-        "  1. Instala Tesseract (en Windows: instalador de UB Mannheim) y marca el\n"
-        "     idioma 'Spanish' durante la instalacion.\n"
-        "  2. Si se instalo en otra ruta, define la variable de entorno TESSDATA_PREFIX\n"
-        "     con la carpeta 'tessdata' que contiene spa.traineddata."
+def cargar_urls() -> list[str]:
+    if not ARCHIVO_URLS.exists():
+        return []
+    with open(ARCHIVO_URLS, encoding="utf-8") as f:
+        return list(json.load(f).get("urls", []))
+
+
+def guardar_urls(urls: list[str]) -> None:
+    ARCHIVO_URLS.parent.mkdir(parents=True, exist_ok=True)
+    with open(ARCHIVO_URLS, "w", encoding="utf-8") as f:
+        json.dump({"urls": urls}, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+
+# --------------------------------------------------------------------------
+# Utilidades
+# --------------------------------------------------------------------------
+def crear_sesion() -> requests.Session:
+    """Sesion HTTP con reintentos ante errores temporales."""
+    sesion = requests.Session()
+    sesion.headers["User-Agent"] = USER_AGENT
+    reintentos = Retry(total=3, backoff_factor=1, status_forcelist=[429, 500, 502, 503, 504])
+    sesion.mount("http://", HTTPAdapter(max_retries=reintentos))
+    sesion.mount("https://", HTTPAdapter(max_retries=reintentos))
+    return sesion
+
+
+def es_pdf(url: str) -> bool:
+    return urlparse(url).path.lower().endswith(".pdf")
+
+
+def limpiar_texto(texto: str) -> str:
+    return re.sub(r"\s+", " ", texto or "").strip()
+
+
+def nombre_de_archivo(url: str) -> str:
+    """<hash-corto-de-URL>_<nombre>.pdf (evita sobrescribir nombres repetidos)."""
+    corto = hashlib.sha1(url.encode("utf-8")).hexdigest()[:8]
+    base = unquote(Path(urlparse(url).path).stem) or "acta"
+    base = re.sub(r"[^\w\-]+", "_", base).strip("_")[:80] or "acta"
+    return f"{corto}_{base}.pdf"
+
+
+def sin_acentos(texto: str) -> str:
+    return "".join(
+        c for c in unicodedata.normalize("NFD", texto) if unicodedata.category(c) != "Mn"
     )
 
 
-# --------------------------------------------------------------------------
-# Extraccion y division
-# --------------------------------------------------------------------------
-def extraer_paginas(ruta, ocr: bool = False) -> list[tuple[int, str]]:
-    """Devuelve [(numero_de_pagina, texto), ...] empezando en la pagina 1."""
-    paginas = []
-    with pymupdf.open(ruta) as doc:
-        for n, pagina in enumerate(doc, 1):
-            if ocr:
-                ocr_pagina = pagina.get_textpage_ocr(
-                    language=OCR_IDIOMA, dpi=OCR_DPI, full=True
-                )
-                texto = pagina.get_text("text", textpage=ocr_pagina)
-            else:
-                texto = pagina.get_text("text")
-            paginas.append((n, texto))
-    return paginas
-
-
-def dividir(texto: str) -> list[str]:
-    """Divide el texto de una pagina en fragmentos de hasta MAX_CARACTERES.
-
-    Corta en limites de palabra y deja un solape entre fragmentos contiguos,
-    para que una frase partida por el corte aparezca completa en alguno.
-    """
-    texto = re.sub(r"\s+", " ", texto).strip()
-    if not texto:
-        return []
-    if len(texto) <= MAX_CARACTERES:
-        return [texto]
-
-    palabras = texto.split(" ")
-    n = len(palabras)
-    fragmentos = []
-    inicio = 0
-    while inicio < n:
-        fin, largo = inicio, 0
-        while fin < n and largo + len(palabras[fin]) + 1 <= MAX_CARACTERES:
-            largo += len(palabras[fin]) + 1
-            fin += 1
-        if fin == inicio:  # una "palabra" mas larga que el maximo
-            fin = inicio + 1
-        fragmentos.append(" ".join(palabras[inicio:fin]))
-        if fin >= n:
-            break
-        # retroceder ~SOLAPE caracteres para el siguiente fragmento
-        nuevo, retro = fin, 0
-        while nuevo > inicio + 1 and retro < SOLAPE:
-            nuevo -= 1
-            retro += len(palabras[nuevo]) + 1
-        inicio = nuevo
-    return fragmentos
+def relacionado_con_actas(url: str, texto: str) -> bool:
+    """True si el enlace parece llevar hacia actas (por su ruta o su texto)."""
+    ruta = urlparse(url).path.lower()
+    if PATRON_PAGINA_ANIO.match(ruta) or PATRON_TEXTO_ANIO.match(texto.strip()):
+        return True
+    cadena = sin_acentos(f"{ruta} {texto}".lower())
+    return any(p in cadena for p in PALABRAS_CLAVE)
 
 
 # --------------------------------------------------------------------------
-# Indexacion
+# Recorrido
 # --------------------------------------------------------------------------
-def indexar_documento(con, doc, ocr: bool = False) -> str:
-    """Indexa un documento y devuelve su nuevo estado.
+def extraer_enlaces(html: str, base: str) -> list[tuple[str, str]]:
+    """Devuelve [(url_absoluta, texto_del_enlace), ...]."""
+    sopa = BeautifulSoup(html, "html.parser")
+    enlaces = []
+    for a in sopa.find_all("a", href=True):
+        url, _ = urldefrag(urljoin(base, a["href"].strip()))
+        if urlparse(url).scheme in ("http", "https"):
+            enlaces.append((url, limpiar_texto(a.get_text(" "))))
+    return enlaces
 
-    Con ocr=True, si la lectura falla (p. ej. Tesseract mal instalado) lanza
-    la excepcion para que main() decida, en vez de marcar el documento.
-    """
-    ruta = db.BASE_DIR / doc["ruta_local"]
-    if not ruta.exists():
-        print(f"   ! no existe el archivo {doc['ruta_local']}")
-        return db.ERROR
+
+def rastrear(sesion: requests.Session, url_inicial: str) -> dict[str, str]:
+    """Recorre desde url_inicial y devuelve {url_pdf: texto_del_enlace}."""
+    dominio = urlparse(url_inicial).netloc
+    cola = deque([(url_inicial, 0)])
+    visitadas = {url_inicial}
+    pdfs: dict[str, str] = {}
+
+    while cola and len(visitadas) <= MAX_PAGINAS_POR_URL:
+        url, nivel = cola.popleft()
+        log.info("Rastreando (nivel %d): %s", nivel, url)
+        try:
+            resp = sesion.get(url, timeout=TIMEOUT)
+            resp.raise_for_status()
+        except requests.RequestException as e:
+            log.warning("No se pudo abrir %s: %s", url, e)
+            time.sleep(PAUSA)
+            continue
+        time.sleep(PAUSA)
+
+        if "html" not in resp.headers.get("Content-Type", "").lower():
+            continue
+
+        for enlace, texto in extraer_enlaces(resp.text, resp.url):
+            if es_pdf(enlace):
+                # conservamos el primer texto no vacio que se encuentre
+                if not pdfs.get(enlace):
+                    pdfs[enlace] = texto
+            elif (
+                nivel < MAX_PROFUNDIDAD
+                and enlace not in visitadas
+                and urlparse(enlace).netloc == dominio
+                and relacionado_con_actas(enlace, texto)
+            ):
+                visitadas.add(enlace)
+                cola.append((enlace, nivel + 1))
+
+    return pdfs
+
+
+# --------------------------------------------------------------------------
+# Descarga
+# --------------------------------------------------------------------------
+def descargar(sesion: requests.Session, con, url: str, texto: str) -> str:
+    """Devuelve 'descargado', 'existente' o 'fallido'."""
+    fila = con.execute(
+        "SELECT id, ruta_local FROM documentos WHERE url = ?", (url,)
+    ).fetchone()
+
+    # Ya registrado Y el archivo sigue en disco -> nada que hacer
+    if fila and (db.BASE_DIR / fila["ruta_local"]).exists():
+        return "existente"
+
+    CARPETA_DESCARGAS.mkdir(parents=True, exist_ok=True)
+    destino = CARPETA_DESCARGAS / nombre_de_archivo(url)
+    temporal = destino.with_suffix(".part")
 
     try:
-        paginas = extraer_paginas(ruta, ocr=ocr)
-    except Exception as e:  # PDF danado, cifrado, OCR no disponible, etc.
-        if ocr:
-            raise
-        print(f"   ! no se pudo leer {doc['ruta_local']}: {e}")
-        return db.ERROR
+        sha = hashlib.sha256()
+        primer_bloque = True
+        with sesion.get(url, stream=True, timeout=TIMEOUT) as resp:
+            resp.raise_for_status()
+            with open(temporal, "wb") as f:
+                for bloque in resp.iter_content(chunk_size=64 * 1024):
+                    if primer_bloque:
+                        if not bloque.startswith(b"%PDF"):
+                            raise ValueError("el archivo no es un PDF valido")
+                        primer_bloque = False
+                    sha.update(bloque)
+                    f.write(bloque)
+        if primer_bloque:
+            raise ValueError("respuesta vacia")
+        temporal.replace(destino)
+    except (requests.RequestException, ValueError, OSError) as e:
+        log.warning("Fallo la descarga de %s: %s", url, e)
+        temporal.unlink(missing_ok=True)
+        return "fallido"
 
-    filas = []
-    for numero, texto in paginas:
-        for fragmento in dividir(texto):
-            filas.append((doc["id"], numero, fragmento, normalizar(fragmento)))
+    ruta = destino.relative_to(db.BASE_DIR).as_posix()
+    ahora = datetime.now(timezone.utc).isoformat()
+    nombre = texto or Path(unquote(urlparse(url).path)).stem
 
-    if sum(len(f[2]) for f in filas) < MIN_CARACTERES_TOTALES:
-        if not ocr:
-            con.execute("DELETE FROM fragmentos WHERE documento_id = ?", (doc["id"],))
-        return db.SIN_TEXTO  # probablemente escaneado (solo imagen)
-
-    con.execute("DELETE FROM fragmentos WHERE documento_id = ?", (doc["id"],))
-    con.executemany(
-        "INSERT INTO fragmentos (documento_id, pagina, texto, texto_normalizado) "
-        "VALUES (?, ?, ?, ?)",
-        filas,
-    )
-    return db.INDEXADO
-
-
-def _seleccionar(con, args) -> list:
-    if args.ocr:
-        filas = con.execute(
-            "SELECT id, nombre, ruta_local FROM documentos "
-            "WHERE estado_indexacion = ? ORDER BY id",
-            (db.SIN_TEXTO,),
-        ).fetchall()
-        if not args.todos:
-            filas = [f for f in filas if PATRON_ACTAS.search(f["nombre"] + " " + f["ruta_local"])]
+    if fila:
+        # Registro existente pero archivo perdido: se re-descargo, hay que re-indexar
+        con.execute("DELETE FROM fragmentos WHERE documento_id = ?", (fila["id"],))
+        con.execute(
+            """UPDATE documentos
+               SET ruta_local = ?, hash_contenido = ?, fecha_descarga = ?,
+                   estado_indexacion = ?
+               WHERE id = ?""",
+            (ruta, sha.hexdigest(), ahora, db.PENDIENTE, fila["id"]),
+        )
     else:
-        filas = con.execute(
-            "SELECT id, nombre, ruta_local FROM documentos "
-            "WHERE estado_indexacion = ? ORDER BY id",
-            (db.PENDIENTE,),
-        ).fetchall()
-    return filas[: args.limite] if args.limite else filas
+        con.execute(
+            """INSERT INTO documentos
+               (url, nombre, ruta_local, hash_contenido, fecha_descarga, estado_indexacion)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (url, nombre, ruta, sha.hexdigest(), ahora, db.PENDIENTE),
+        )
+    con.commit()
+    return "descargado"
+
+
+# --------------------------------------------------------------------------
+# Comandos
+# --------------------------------------------------------------------------
+def cmd_run(_args) -> int:
+    urls = cargar_urls()
+    if not urls:
+        print('No hay URLs registradas. Agrega una con: python scraper.py add-url "<URL>"')
+        return 1
+
+    sesion = crear_sesion()
+    con = db.get_connection()
+    resumen = {"descargado": 0, "existente": 0, "fallido": 0}
+    vistos: set[str] = set()
+
+    for url_inicial in urls:
+        print(f"\n== {url_inicial}")
+        pdfs = rastrear(sesion, url_inicial)
+        print(f"   {len(pdfs)} PDFs encontrados")
+        for url_pdf, texto in sorted(pdfs.items()):
+            if url_pdf in vistos:
+                continue
+            vistos.add(url_pdf)
+            estado = descargar(sesion, con, url_pdf, texto)
+            resumen[estado] += 1
+            if estado == "descargado":
+                print(f"   + {texto or url_pdf}")
+                time.sleep(PAUSA)
+
+    con.close()
+    print(
+        f"\nResumen: {resumen['descargado']} descargados, "
+        f"{resumen['existente']} ya existentes, {resumen['fallido']} fallidos."
+    )
+    return 0
+
+
+def cmd_add_url(args) -> int:
+    url = args.url.strip()
+    partes = urlparse(url)
+    if partes.scheme not in ("http", "https") or not partes.netloc:
+        print("URL invalida: debe empezar con http:// o https://")
+        return 1
+    urls = cargar_urls()
+    if url in urls:
+        print("Esa URL ya estaba registrada.")
+        return 0
+    urls.append(url)
+    guardar_urls(urls)
+    print(f"URL agregada ({len(urls)} registradas).")
+    return 0
+
+
+def cmd_list_urls(_args) -> int:
+    urls = cargar_urls()
+    if not urls:
+        print("No hay URLs registradas.")
+    for i, u in enumerate(urls, 1):
+        print(f"{i}. {u}")
+    return 0
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Extrae e indexa el texto de los PDFs.")
-    ap.add_argument("--todo", action="store_true", help="reindexar todos los documentos")
-    ap.add_argument("--ocr", action="store_true", help="aplicar OCR a los documentos sin texto")
-    ap.add_argument("--todos", action="store_true", help="con --ocr: no limitar a actas/sesiones")
-    ap.add_argument("--limite", type=int, default=0, help="procesar como maximo N documentos")
-    args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    ap = argparse.ArgumentParser(description="Descarga actas en PDF desde sitios web.")
+    sub = ap.add_subparsers(dest="comando", required=True)
 
-    if args.ocr:
-        configurar_tesseract()
-
-    con = db.get_connection()
-    if args.todo and not args.ocr:
-        con.execute("UPDATE documentos SET estado_indexacion = ?", (db.PENDIENTE,))
-        con.commit()
-
-    pendientes = _seleccionar(con, args)
-    if not pendientes:
-        print(
-            "No hay documentos sin texto que coincidan para OCR."
-            if args.ocr
-            else "No hay documentos pendientes de indexar."
-        )
-        return 0
-
-    resumen = {db.INDEXADO: 0, db.SIN_TEXTO: 0, db.ERROR: 0}
-    problemas = []
-    fallos_seguidos = 0
-    for i, doc in enumerate(pendientes, 1):
-        inicio_t = time.perf_counter()
-        print(f"[{i}/{len(pendientes)}] {doc['nombre']}", flush=True)
-        try:
-            estado = indexar_documento(con, doc, ocr=args.ocr)
-        except Exception as e:  # solo ocurre con --ocr
-            fallos_seguidos += 1
-            print(f"   ! fallo el OCR: {e}")
-            if fallos_seguidos >= 3:
-                print(
-                    "\nEl OCR fallo 3 veces seguidas; probablemente Tesseract o sus datos de "
-                    "idioma no estan bien instalados. Los documentos siguen como sin_texto."
-                )
-                break
-            continue
-        fallos_seguidos = 0
-        if args.ocr:
-            print(f"   {time.perf_counter() - inicio_t:.1f} s")
-        con.execute(
-            "UPDATE documentos SET estado_indexacion = ? WHERE id = ?", (estado, doc["id"])
-        )
-        con.commit()
-        resumen[estado] += 1
-        if estado != db.INDEXADO:
-            problemas.append((estado, doc["nombre"], doc["ruta_local"]))
-
-    print(
-        f"\nResumen: {resumen[db.INDEXADO]} indexados, "
-        f"{resumen[db.SIN_TEXTO]} sin texto, {resumen[db.ERROR]} con error."
+    sub.add_parser("run", help="recorre las URLs registradas y descarga PDFs nuevos").set_defaults(
+        func=cmd_run
     )
-    if problemas:
-        print("\nPDFs que no se pudieron indexar:")
-        for estado, nombre, ruta in problemas:
-            etiqueta = "sin texto (posible escaneo)" if estado == db.SIN_TEXTO else "error"
-            print(f"  - {nombre} [{etiqueta}] -> {ruta}")
-        if not args.ocr and any(p[0] == db.SIN_TEXTO for p in problemas):
-            print("\nPuedes leer los escaneos con OCR: python indexer.py --ocr")
-    con.close()
-    return 0
+    p = sub.add_parser("add-url", help="registra una URL nueva")
+    p.add_argument("url")
+    p.set_defaults(func=cmd_add_url)
+    sub.add_parser("list-urls", help="muestra las URLs registradas").set_defaults(
+        func=cmd_list_urls
+    )
+
+    args = ap.parse_args()
+    return args.func(args)
 
 
 if __name__ == "__main__":
