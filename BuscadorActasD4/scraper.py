@@ -30,7 +30,7 @@ import db
 # Configuracion (ajustar aqui)
 # --------------------------------------------------------------------------
 MAX_PROFUNDIDAD = 3            # niveles de enlaces a seguir desde la URL inicial
-PAUSA = 0                    # segundos entre solicitudes
+PAUSA = 1                    # segundos entre solicitudes
 TIMEOUT = 30                   # segundos por solicitud
 MAX_PAGINAS_POR_URL = 300      # tope de seguridad por cada URL registrada
 # Solo se siguen enlaces cuya ruta o texto contengan alguna de estas palabras
